@@ -6,7 +6,7 @@ import os
 import posixpath
 import re
 import zipfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from pypdf import PdfReader
 
@@ -453,15 +453,20 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
 
 
 def processar_pdf_bytes(pdf_bytes: bytes, nome_arquivo: str = "") -> List[Dict[str, Any]]:
-    """Extrai texto/OCR de um PDF e encaminha ao parser da concessionária correspondente."""
-    from .alupar import parse_fatura_alupar
+    """Extrai texto/OCR de um PDF avulso e encaminha ao parser da concessionária correspondente.
+
+    ALUPAR/ACE: só a Fatura gera registro (incompleto, sem Relatório e NF). Relatório e DANFE soltos
+    são ignorados; o pacote completo (pasta com Fatura + Relatório + NF.xml) é tratado em _processar_zip.
+    """
+    from .alupar import processar_pdf_avulso
     from .netz import parse_fatura_netz
 
     texto = extrair_texto_pdf(pdf_bytes)
     conc = detectar_concessionaria(texto)
 
     if conc == CONCESSIONARIA_ALUPAR:
-        return [parse_fatura_alupar(texto, nome_arquivo)]
+        reg = processar_pdf_avulso(texto, nome_arquivo)
+        return [reg] if reg else []
     if conc in (CONCESSIONARIA_NETZ, "COMERC"):
         return [parse_fatura_netz(texto, nome_arquivo)]
 
@@ -469,21 +474,98 @@ def processar_pdf_bytes(pdf_bytes: bytes, nome_arquivo: str = "") -> List[Dict[s
     return [reg]
 
 
-def processar_arquivos_upload(arquivos: List[tuple[str, bytes]]) -> List[Dict[str, Any]]:
-    """Processa uma lista de uploads (PDFs avulsos ou pacotes ZIP contendo PDFs)."""
+def _nome_entrada_zip(info: zipfile.ZipInfo) -> str:
+    """Caminho da entrada do ZIP com acentos corrigidos e separador '/'."""
+    nome = info.filename
+    if not info.flag_bits & 0x800:  # UTF-8 não declarado: o Python decodificou como cp437
+        try:
+            nome = nome.encode("cp437").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    # algumas ferramentas gravam os acentos como "#U00e7"
+    nome = re.sub(r"#U([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), nome)
+    return nome.replace("\\", "/")
+
+
+def _processar_zip(raw: bytes, progresso: Optional[Callable[[str], None]] = None) -> List[Dict[str, Any]]:
+    """Processa um ZIP: pastas ALUPAR/ACE (Fatura + Relatório + NF.xml -> 1 registro) e PDFs soltos."""
+    from .alupar import classificar_documento, montar_registro_alupar, papel_do_arquivo  # evita import circular
+
+    def avisar(msg: str) -> None:
+        if progresso:
+            progresso(msg)
+
+    registros: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        entradas: Dict[str, zipfile.ZipInfo] = {}
+        for info in zf.infolist():
+            caminho = _nome_entrada_zip(info)
+            base = posixpath.basename(caminho)
+            if info.is_dir() or caminho.startswith("__MACOSX/") or not base or base.startswith((".", "__")):
+                continue
+            entradas[caminho] = info
+
+        # 1) Pacotes ALUPAR/ACE: uma pasta por unidade, com Fatura.pdf, Relatorio.pdf, DANFE.pdf e NF.xml
+        pastas: Dict[str, Dict[str, str]] = {}
+        for caminho in sorted(entradas):
+            papel = papel_do_arquivo(posixpath.basename(caminho))
+            if papel:
+                pastas.setdefault(posixpath.dirname(caminho), {}).setdefault(papel, caminho)
+
+        consumidos = set()
+        for pasta, arqs in pastas.items():
+            textos = {
+                papel: extrair_texto_pdf(zf.read(entradas[arqs[papel]]))
+                for papel in ("fatura", "relatorio")
+                if papel in arqs
+            }
+            eh_alupar = (
+                classificar_documento(textos.get("fatura", "")) == "fatura"
+                or classificar_documento(textos.get("relatorio", "")) == "relatorio"
+            )
+            if not eh_alupar:
+                continue  # pasta de outra origem (ex.: CEMIG com arquivo chamado "Fatura..."): segue o fluxo normal
+            xml_bytes = zf.read(entradas[arqs["xml"]]) if "xml" in arqs else None
+            avisar(f"ALUPAR/ACE — pasta {posixpath.basename(pasta) or '(raiz)'}")
+            registros.append(
+                montar_registro_alupar(
+                    textos.get("fatura", ""),
+                    textos.get("relatorio", ""),
+                    xml_bytes,
+                    posixpath.basename(pasta),
+                    arqs.get("fatura") or arqs["relatorio"],
+                )
+            )
+            consumidos.update(arqs.values())
+
+        # 2) Demais PDFs (CEMIG, NETZ...)
+        for caminho in sorted(entradas):
+            if caminho in consumidos or not caminho.lower().endswith(".pdf"):
+                continue
+            avisar(posixpath.basename(caminho))
+            registros.extend(processar_pdf_bytes(zf.read(entradas[caminho]), posixpath.basename(caminho)))
+    return registros
+
+
+def processar_arquivos_upload(
+    arquivos: List[tuple[str, bytes]],
+    progresso: Optional[Callable[[str], None]] = None,
+) -> List[Dict[str, Any]]:
+    """Processa uploads (PDFs avulsos ou ZIPs) e devolve os registros por mês e unidade (ordem alfabética).
+
+    progresso: função opcional chamada com uma mensagem a cada pacote/arquivo lido (alimenta a tela).
+    """
     resultados: List[Dict[str, Any]] = []
     for nome, conteudo in arquivos:
         lower = nome.lower()
         if lower.endswith(".zip"):
-            with zipfile.ZipFile(io.BytesIO(conteudo)) as zf:
-                for info in sorted(zf.infolist(), key=lambda x: x.filename):
-                    if info.is_dir():
-                        continue
-                    base = posixpath.basename(info.filename)
-                    if not base or base.startswith(".") or base.startswith("__"):
-                        continue
-                    if base.lower().endswith(".pdf"):
-                        resultados.extend(processar_pdf_bytes(zf.read(info.filename), base))
+            if progresso:
+                progresso(f"Abrindo {nome}")
+            resultados.extend(_processar_zip(conteudo, progresso))
         elif lower.endswith(".pdf"):
+            if progresso:
+                progresso(os.path.basename(nome))
             resultados.extend(processar_pdf_bytes(conteudo, os.path.basename(nome)))
+
+    resultados.sort(key=lambda r: (r.get("ordem_mes", "9999-99"), str(r.get("unidade", "")).upper(), r.get("concessionaria", "")))
     return resultados
