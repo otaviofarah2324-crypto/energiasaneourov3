@@ -28,7 +28,14 @@ import unicodedata
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
-from .config import CONCESSIONARIA_ALUPAR, MESES_NUM, MESES_PT, UC_PARA_UNIDADE, UNIDADES_ALTA_TENSAO
+from .config import (
+    CONCESSIONARIA_ALUPAR,
+    MESES_NUM,
+    MESES_PT,
+    UC_PARA_UNIDADE,
+    UNIDADES_ALTA_TENSAO,
+    normalizar_nome_unidade,
+)
 from .extract import parse_brl_number, ref_para_mes_ano_planilha, ref_para_ordem_cronologica
 
 # Nomes de mês por extenso (JANEIRO, MARÇO...), do mais longo para o mais curto
@@ -294,8 +301,11 @@ def montar_registro_alupar(
     unidade = UC_PARA_UNIDADE.get(uc, "")
     if not unidade:
         nome_pasta = (pasta or "").strip()
-        unidade = (nome_pasta if nome_pasta.startswith("SNO_") else f"SNO_{nome_pasta}") if nome_pasta else (
-            f"UC {uc}" if uc else "")
+        unidade = normalizar_nome_unidade(nome_pasta) or (
+            (nome_pasta if nome_pasta.startswith("SNO_") else f"SNO_{nome_pasta}") if nome_pasta else (
+                f"UC {uc}" if uc else ""
+            )
+        )
         obs.append(f"UC {uc or '?'} não cadastrada em UC_PARA_UNIDADE: conferir o nome da unidade")
 
     # Modalidade: o Relatório traz a estrutura tarifária; confere com o cadastro de Alta Tensão

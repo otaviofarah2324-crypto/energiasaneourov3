@@ -18,6 +18,7 @@ from .config import (
     MESES_PT,
     UC_PARA_UNIDADE,
     UNIDADES_ALTA_TENSAO,
+    normalizar_nome_unidade,
 )
 
 
@@ -177,20 +178,25 @@ def detectar_concessionaria(texto: str) -> str:
 
 
 def inferir_nome_unidade(uc_numerica: str, nome_arquivo: str, texto: str) -> str:
-    """Resolve o nome padronizado SNO_... pela UC ou fallback pelo nome do arquivo."""
+    """Resolve o nome padronizado SNO_... pela UC ou fallback pelo nome do arquivo/texto."""
     if uc_numerica in UC_PARA_UNIDADE:
         return UC_PARA_UNIDADE[uc_numerica]
 
     base = os.path.splitext(os.path.basename(nome_arquivo))[0]
     base_sem_uc = re.sub(r"[_\-\s]*\d{6,14}$", "", base).strip(" _-")
     if base_sem_uc:
-        norm = base_sem_uc.lower()
-        for nome_sno in set(UC_PARA_UNIDADE.values()):
-            limpo = nome_sno.replace("SNO_", "").lower()
-            if norm in limpo or limpo in norm:
-                return nome_sno
+        resolvido = normalizar_nome_unidade(base_sem_uc)
+        if resolvido:
+            return resolvido
         if base_sem_uc.upper() not in {"FATURA", "CONTA", "CEMIG", "ENERGIA"}:
             return base_sem_uc if base_sem_uc.startswith("SNO_") else f"SNO_{base_sem_uc}"
+
+    if texto:
+        for termo in ("reservatorio dionisio", "reserv. dionisio", "caixa 600"):
+            if termo in texto.lower():
+                resolvido_txt = normalizar_nome_unidade(termo)
+                if resolvido_txt:
+                    return resolvido_txt
 
     return f"UC {uc_numerica}" if uc_numerica else base
 

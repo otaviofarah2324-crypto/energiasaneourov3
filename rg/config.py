@@ -1,3 +1,5 @@
+import re
+from typing import Dict, Optional
 """Configurações de concessionárias, meses, mapeamento SNO_ e perfis tarifários SANEOURO."""
 
 CONCESSIONARIA_ALUPAR = "ACE"
@@ -137,3 +139,57 @@ UNIDADES_ALTA_TENSAO = {
     "SNO_Poço II Antônio Pereira": {"cemig_tarifa": "Alta Tensão_Verde", "ace_tarifa": "Alta Tensão_Verde"},
     "SNO_Sistema Produtor - Caixa 3": {"cemig_tarifa": "Alta Tensão_Verde", "ace_tarifa": "Alta Tensão_Verde"},
 }
+
+
+ALIASES_UNIDADE: Dict[str, str] = {
+    "reservatorio dionisio": "SNO_Reserv. Dionísio",
+    "reserv dionisio": "SNO_Reserv. Dionísio",
+    "dionisio": "SNO_Reserv. Dionísio",
+    "caixa 600": "SNO_EEAT E Res. Caixa 600",
+    "res caixa 600": "SNO_EEAT E Res. Caixa 600",
+    "reserv caixa 600": "SNO_EEAT E Res. Caixa 600",
+    "reservatorio caixa 600": "SNO_EEAT E Res. Caixa 600",
+    "eeat caixa 600": "SNO_EEAT E Res. Caixa 600",
+    "eeat res caixa 600": "SNO_EEAT E Res. Caixa 600",
+    "eeat e res caixa 600": "SNO_EEAT E Res. Caixa 600",
+}
+
+
+def _chave_normalizada_unidade(texto: str) -> str:
+    import unicodedata
+
+    sem_acento = "".join(
+        c for c in unicodedata.normalize("NFD", str(texto or ""))
+        if unicodedata.category(c) != "Mn"
+    ).lower()
+    sem_prefixo = re.sub(r"^sno[_\-\s]*", "", sem_acento)
+    sem_pont = re.sub(r"[^a-z0-9]+", " ", sem_prefixo).strip()
+    return sem_pont
+
+
+def normalizar_nome_unidade(candidato: str) -> Optional[str]:
+    """Converte nomes de arquivo/pasta/alias para o nome oficial SNO_... da planilha."""
+    chave = _chave_normalizada_unidade(candidato)
+    if not chave:
+        return None
+
+    if chave in ALIASES_UNIDADE:
+        return ALIASES_UNIDADE[chave]
+
+    chave_expandida = re.sub(r"\breserv\b", "reservatorio", chave)
+    if chave_expandida in ALIASES_UNIDADE:
+        return ALIASES_UNIDADE[chave_expandida]
+
+    for nome_sno in set(UC_PARA_UNIDADE.values()):
+        limpo = _chave_normalizada_unidade(nome_sno)
+        if chave == limpo or chave in limpo or limpo in chave:
+            return nome_sno
+        limpo_expandido = re.sub(r"\breserv\b", "reservatorio", limpo)
+        if (
+            chave_expandida == limpo_expandido
+            or chave_expandida in limpo_expandido
+            or limpo_expandido in chave_expandida
+        ):
+            return nome_sno
+
+    return None
