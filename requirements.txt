@@ -1,0 +1,9 @@
+streamlit>=1.32.0
+openpyxl>=3.1.2
+pypdf>=4.0.0
+pdfplumber>=0.10.3
+pandas>=2.1.0
+# OCR das faturas NETZ impressas como PDF sem texto (precisa também do programa Tesseract: ver packages.txt)
+pypdfium2>=4.30.0
+pytesseract>=0.3.10
+Pillow>=10.0.0
