@@ -469,12 +469,12 @@ def processar_pdf_bytes(pdf_bytes: bytes, nome_arquivo: str = "") -> List[Dict[s
 
     if conc == CONCESSIONARIA_ALUPAR:
         reg = processar_pdf_avulso(texto, nome_arquivo)
-        return [reg] if reg else []
+        return [finalizar_extracao_registro(reg)] if reg else []
     if conc in (CONCESSIONARIA_NETZ, "COMERC"):
-        return [parse_fatura_netz(texto, nome_arquivo)]
+        return [finalizar_extracao_registro(parse_fatura_netz(texto, nome_arquivo))]
 
     reg = parse_fatura_cemig(texto, nome_arquivo)
-    return [reg]
+    return [finalizar_extracao_registro(reg)]
 
 
 def _nome_entrada_zip(info: zipfile.ZipInfo) -> str:
@@ -531,12 +531,14 @@ def _processar_zip(raw: bytes, progresso: Optional[Callable[[str], None]] = None
             xml_bytes = zf.read(entradas[arqs["xml"]]) if "xml" in arqs else None
             avisar(f"ALUPAR/ACE — pasta {posixpath.basename(pasta) or '(raiz)'}")
             registros.append(
-                montar_registro_alupar(
-                    textos.get("fatura", ""),
-                    textos.get("relatorio", ""),
-                    xml_bytes,
-                    posixpath.basename(pasta),
-                    arqs.get("fatura") or arqs["relatorio"],
+                finalizar_extracao_registro(
+                    montar_registro_alupar(
+                        textos.get("fatura", ""),
+                        textos.get("relatorio", ""),
+                        xml_bytes,
+                        posixpath.basename(pasta),
+                        arqs.get("fatura") or arqs["relatorio"],
+                    )
                 )
             )
             consumidos.update(arqs.values())
@@ -559,7 +561,15 @@ def processar_arquivos_upload(
     progresso: função opcional chamada com uma mensagem a cada pacote/arquivo lido (alimenta a tela).
     """
     resultados: List[Dict[str, Any]] = []
+    hashes_vistos: set[str] = set()
     for nome, conteudo in arquivos:
+        file_hash = calcular_hash_bytes(conteudo)
+        if file_hash in hashes_vistos:
+            if progresso:
+                progresso(f"Ignorando arquivo duplicado (SHA-256): {os.path.basename(nome)}")
+            continue
+        hashes_vistos.add(file_hash)
+
         lower = nome.lower()
         if lower.endswith(".zip"):
             if progresso:
@@ -572,3 +582,126 @@ def processar_arquivos_upload(
 
     resultados.sort(key=lambda r: (r.get("ordem_mes", "9999-99"), str(r.get("unidade", "")).upper(), r.get("concessionaria", "")))
     return resultados
+
+
+FORNECEDORES_AUXILIARES = {"ACE", "ALUPAR", "COMERC", "NETZ"}
+
+
+def calcular_hash_bytes(conteudo: bytes) -> str:
+    """Gera hash SHA-256 para descartar arquivos idênticos no mesmo lote de upload."""
+    return hashlib.sha256(conteudo).hexdigest()
+
+
+def normalizar_registro_cemig(registro: Dict[str, Any]) -> Dict[str, Any]:
+    """Garante que faturas CEMIG nunca gravem valor na coluna de consumo injetado,
+    preservando apenas a flag booleana (tem_injecao / tem_injetada) que cria a guia auxiliar abaixo.
+    """
+    conc = str(registro.get("concessionaria") or registro.get("fornecedor") or "").strip().upper()
+    if conc != "CEMIG":
+        return registro
+
+    val_inj_kwh = registro.get("kwh_injetado")
+    val_inj_alt = registro.get("consumo_injetado")
+    tem_gd = bool(
+        registro.get("tem_injecao")
+        or registro.get("tem_injetada")
+        or (isinstance(val_inj_kwh, (int, float)) and val_inj_kwh > 0)
+        or (isinstance(val_inj_alt, (int, float)) and val_inj_alt > 0)
+    )
+
+    registro["tem_injecao"] = tem_gd
+    registro["tem_injetada"] = tem_gd
+    # Nunca preenche a coluna de consumo injetado na linha da CEMIG
+    registro["kwh_injetado"] = None
+    if "consumo_injetado" in registro:
+        registro["consumo_injetado"] = None
+    return registro
+
+
+def auditar_registro_extraido(
+    registro: Dict[str, Any],
+    historico_uc: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Valida padrão de UC, tarifa implícita (R$/kWh) e desvio frente ao histórico da UC."""
+    from statistics import mean
+
+    alertas: List[str] = list(registro.get("alertas") or [])
+    conc = str(registro.get("concessionaria") or registro.get("fornecedor") or "").strip().upper()
+    uc_limpa = re.sub(r"\D", "", str(registro.get("uc") or ""))
+
+    if uc_limpa and len(uc_limpa) not in range(10, 14):
+        msg_uc = f"UC fora do padrão de 10 a 13 dígitos ({uc_limpa})"
+        if msg_uc not in alertas:
+            alertas.append(msg_uc)
+
+    # Consumo total medido conforme tipo de fatura
+    consumo = registro.get("consumo_kwh")
+    if consumo is None:
+        if conc == "CEMIG":
+            if registro.get("kwh_cativo") is not None:
+                consumo = registro.get("kwh_cativo")
+            else:
+                hp = registro.get("kwh_hp") or 0.0
+                hfp = registro.get("kwh_hfp") or 0.0
+                consumo = (hp + hfp) if (hp or hfp) else None
+        elif conc in {"NETZ", "COMERC"}:
+            consumo = registro.get("kwh_injetado")
+
+    valor = registro.get("valor_total")
+
+    # Checagem de tarifa efetiva (não se aplica a ACE/ALUPAR que levam apenas valor total)
+    if (
+        conc not in {"ACE", "ALUPAR", "ALUPAR / ACE"}
+        and isinstance(consumo, (int, float))
+        and consumo > 100
+        and isinstance(valor, (int, float))
+        and valor > 0
+    ):
+        tarifa_efetiva = valor / consumo
+        if tarifa_efetiva < 0.25 or tarifa_efetiva > 2.50:
+            msg_tar = (
+                f"Tarifa implícita atípica: R$ {tarifa_efetiva:.2f}/kWh "
+                f"(verificar separador decimal/OCR)"
+            )
+            if msg_tar not in alertas:
+                alertas.append(msg_tar)
+
+    # Comparação com média histórica da mesma unidade/UC na planilha
+    if historico_uc and isinstance(valor, (int, float)) and valor > 0:
+        valores_hist = [
+            float(h["valor_total"])
+            for h in historico_uc
+            if isinstance(h.get("valor_total"), (int, float)) and h["valor_total"] > 0
+        ]
+        if len(valores_hist) >= 2:
+            media_hist = mean(valores_hist[-6:])
+            variacao = abs(valor - media_hist) / media_hist
+            if variacao > 0.40:
+                msg_hist = (
+                    f"Valor R$ {valor:.2f} difere {variacao:.0%} da média histórica "
+                    f"(R$ {media_hist:.2f})"
+                )
+                if msg_hist not in alertas:
+                    alertas.append(msg_hist)
+
+    registro["alertas"] = alertas
+    registro["precisa_revisao"] = bool(alertas)
+
+    if alertas:
+        obs_atual = str(registro.get("observacao") or "").strip()
+        novos = [f"[ALERTA] {a}" for a in alertas if f"[ALERTA] {a}" not in obs_atual]
+        if novos:
+            prefixo = f"{obs_atual}; " if obs_atual else ""
+            registro["observacao"] = prefixo + "; ".join(novos)
+
+    return registro
+
+
+def finalizar_extracao_registro(
+    registro: Dict[str, Any],
+    historico_uc: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Pipeline único chamado ao final da extração de qualquer fatura."""
+    registro = normalizar_registro_cemig(registro)
+    registro = auditar_registro_extraido(registro, historico_uc=historico_uc)
+    return registro
