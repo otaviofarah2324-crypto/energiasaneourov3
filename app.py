@@ -1,94 +1,96 @@
-"""Aplicação Streamlit - Controle de Energia SANEOURO (CEMIG Grupo B/A, NETZ, COMERC, ACE, ALUPAR)."""
+"""Aplicação Streamlit — Controle de Energia SANEOURO (Controle_Energia)."""
 
 import pandas as pd
 import streamlit as st
 
-from rg.extract import processar_uploads
+from rg.extract import processar_arquivos_upload
 from rg.planilha import gerar_planilha_excel
 
-st.set_page_config(page_title="Controle de Energia SANEOURO", layout="wide")
-st.title("Controle de Energia SANEOURO — Leitor de Faturas")
-st.caption("Suporte a CEMIG (Convencional B3, Custo de Disponibilidade, GD I/II), NETZ (inclusive PDF sem texto, via OCR), COMERC/Vagalume, ACE e ALUPAR.")
-
-
-class _UploadBytes:
-    """Preserva o conteúdo binário do UploadedFile para permitir reprocessamento."""
-
-    def __init__(self, uploaded_file):
-        self.name = uploaded_file.name
-        self._data = uploaded_file.getvalue()
-
-    def read(self) -> bytes:
-        return self._data
-
-
-col1, col2 = st.columns(2)
-with col1:
-    arquivos_faturas = st.file_uploader(
-        "Envie as faturas em PDF ou arquivo ZIP",
-        type=["pdf", "zip"],
-        accept_multiple_files=True,
-    )
-with col2:
-    planilha_existente = st.file_uploader(
-        "Planilha base existente (opcional, para acrescentar linhas)",
-        type=["xlsx"],
-        accept_multiple_files=False,
-    )
-
-if not arquivos_faturas:
-    st.session_state.pop("registros_processados", None)
-    st.session_state.pop("excel_bytes", None)
-
-processar = st.button(
-    "Processar faturas",
-    type="primary",
-    disabled=not arquivos_faturas,
+st.set_page_config(
+    page_title="Controle de Energia — SANEOURO",
+    page_icon="⚡",
+    layout="wide",
 )
 
-if processar and arquivos_faturas:
-    with st.spinner("Lendo faturas e executando OCR quando necessário..."):
-        uploads_buffer = [_UploadBytes(f) for f in arquivos_faturas]
-        registros = processar_uploads(uploads_buffer)
-    base_bytes = planilha_existente.getvalue() if planilha_existente else None
-    excel_bytes = gerar_planilha_excel(registros, base_bytes) if registros else None
-    st.session_state["registros_processados"] = registros
-    st.session_state["excel_bytes"] = excel_bytes
+st.title("⚡ Controle de Energia — SANEOURO")
+st.caption(
+    "Extração automática de faturas (CEMIG Grupo B/A com HP e HFP + OCR, NETZ, COMERC e ALUPAR/ACE) "
+    "e atualização fiel da aba **Controle_Energia**."
+)
 
-if "registros_processados" in st.session_state:
-    registros = st.session_state["registros_processados"]
-    excel_bytes = st.session_state.get("excel_bytes")
+col_esq, col_dir = st.columns([1, 1])
+
+with col_esq:
+    planilha_file = st.file_uploader(
+        "1. Planilha modelo (rg energia.xlsx)",
+        type=["xlsx"],
+        help="Envie a planilha oficial com a aba Controle_Energia.",
+    )
+
+with col_dir:
+    faturas_files = st.file_uploader(
+        "2. Faturas em PDF ou pacotes ZIP",
+        type=["pdf", "zip"],
+        accept_multiple_files=True,
+        help="Aceita múltiplos PDFs individuais ou arquivos .zip contendo faturas.",
+    )
+
+if faturas_files:
+    uploads = [(f.name, f.read()) for f in faturas_files]
+    with st.spinner("Processando faturas e aplicando OCR quando necessário..."):
+        registros = processar_arquivos_upload(uploads)
 
     if not registros:
-        st.warning("Nenhuma fatura válida foi encontrada nos arquivos enviados.")
+        st.warning("Nenhum PDF válido foi encontrado nos arquivos enviados.")
     else:
+        st.subheader(f"Faturas extraídas ({len(registros)})")
         df = pd.DataFrame(registros)
-        # ALUPAR/ACE traz só o valor total e NETZ só kWh injetado + total: o que não se aplica vem vazio (None) e não entra nas somas
-        for col in ("kwh_medido", "kwh_cativo", "valor_cativo", "kwh_injetado", "valor_injetado", "outros_valores", "valor_total"):
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-        st.success(f"{len(registros)} fatura(s) lida(s) com sucesso.")
-
-        alertas = [r for r in registros if r.get("observacao")]
-        for al in alertas:
-            st.warning(f"**{al['arquivo']}**: {al['observacao']}")
-
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Total Faturado", f"R$ {df['valor_total'].sum():,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
-        c2.metric("Cativo / Disp. (R$)", f"R$ {df['valor_cativo'].sum():,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
-        c3.metric("Consumo Cativo (kWh)", f"{df['kwh_cativo'].sum():,.0f}".replace(",", "."))
-        c4.metric("Energia Injetada GD (kWh)", f"{df['kwh_injetado'].sum():,.0f}".replace(",", "."))
-
-        exibir_cols = [
-            "referencia", "unidade", "uc_formatada", "concessionaria", "vencimento",
-            "kwh_medido", "kwh_cativo", "valor_cativo", "kwh_injetado", "valor_injetado",
-            "outros_valores", "valor_total", "endereco", "arquivo", "observacao",
+        colunas_exibir = [
+            "unidade",
+            "uc",
+            "concessionaria",
+            "fonte_energia",
+            "tarifa_modalidade",
+            "bandeira",
+            "mes_planilha",
+            "ano_planilha",
+            "kwh_cativo",
+            "kwh_hp",
+            "kwh_hfp",
+            "kwh_injetado",
+            "valor_total",
+            "observacao",
+            "arquivo",
         ]
-        st.dataframe(df[exibir_cols], use_container_width=True, hide_index=True)
+        colunas_presentes = [c for c in colunas_exibir if c in df.columns]
+        df_editado = st.data_editor(
+            df[colunas_presentes],
+            use_container_width=True,
+            num_rows="dynamic",
+            key="editor_faturas",
+        )
 
-        if excel_bytes:
-            st.download_button(
-                label="Baixar Planilha Excel Atualizada (.xlsx)",
-                data=excel_bytes,
-                file_name="controle_energia_saneouro.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
+        # Reconstrói lista de registros preservando ordem_mes para preenchimento
+        registros_finais = df_editado.where(pd.notnull(df_editado), None).to_dict(orient="records")
+        for idx, reg in enumerate(registros_finais):
+            if idx < len(registros):
+                reg["ordem_mes"] = registros[idx].get("ordem_mes", "9999-99")
+
+        if planilha_file is not None:
+            try:
+                excel_atualizado = gerar_planilha_excel(
+                    registros_finais,
+                    planilha_base_bytes=planilha_file.getvalue(),
+                )
+                st.success("Planilha Controle_Energia atualizada com sucesso!")
+                st.download_button(
+                    label="⬇️ Baixar rg energia.xlsx atualizado",
+                    data=excel_atualizado,
+                    file_name="rg energia_atualizado.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                )
+            except Exception as exc:
+                st.error(f"Erro ao atualizar a planilha: {exc}")
+        else:
+            st.info("Envie a planilha modelo **rg energia.xlsx** acima para habilitar o download atualizado.")

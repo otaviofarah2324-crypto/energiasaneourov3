@@ -1,4 +1,4 @@
-"""Extração de faturas de energia (CEMIG Grupo B/A, NETZ, COMERC/Vagalume, ACE, ALUPAR)."""
+"""Extração de faturas de energia (CEMIG Grupo B/A com HP e HFP, NETZ, COMERC, ACE/ALUPAR)."""
 
 import hashlib
 import io
@@ -10,7 +10,15 @@ from typing import Any, Dict, List, Optional
 
 from pypdf import PdfReader
 
-from .config import CONCESSIONARIA_ALUPAR, CONCESSIONARIA_NETZ, MESES_NUM, MESES_PT, UC_PARA_UNIDADE
+from .config import (
+    CONCESSIONARIA_ALUPAR,
+    CONCESSIONARIA_NETZ,
+    MESES_NUM,
+    MESES_PLANILHA,
+    MESES_PT,
+    UC_PARA_UNIDADE,
+    UNIDADES_ALTA_TENSAO,
+)
 
 
 def parse_brl_number(val_str: str) -> float:
@@ -33,36 +41,53 @@ def parse_brl_number(val_str: str) -> float:
         return 0.0
 
 
-def normalizar_referencia(texto: str) -> str:
-    """Normaliza referência de fatura para MMM/YYYY (ex: NOV/2026) e retorna chave ordenável YYYY-MM."""
-    m = re.search(
-        r"(?:Referente\s+a|M[êe]s\s+de\s+Refer[êe]ncia|Ref\.?\s*:?)\s*"
-        r"([A-Za-zÇç]{3,9})\s*/\s*(20\d{2}|\d{2})",
-        texto,
-        re.IGNORECASE,
-    )
-    if not m:
+def normalizar_referencia(texto: str, nome_arquivo: str = "") -> str:
+    """Normaliza referência de fatura para MMM/YYYY (ex: OUT/2026)."""
+    for fonte in (texto, nome_arquivo):
+        if not fonte:
+            continue
         m = re.search(
-            r"\b(JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ|"
-            r"Janeiro|Fevereiro|Mar[çc]o|Abril|Maio|Junho|Julho|Agosto|Setembro|Outubro|Novembro|Dezembro)"
-            r"\s*/\s*(20\d{2})\b",
-            texto,
+            r"(?:Referente\s+a|M[êe]s\s+(?:de\s+)?Refer[êe]ncia|Ref\.?\s*:?)\s*"
+            r"([A-Za-zÇç]{3,9})\s*[/\-]\s*(20\d{2}|\d{2})",
+            fonte,
             re.IGNORECASE,
         )
-    if not m:
-        return ""
-    mes_raw = m.group(1).upper()
-    ano_raw = m.group(2)
-    if len(ano_raw) == 2:
-        ano_raw = "20" + ano_raw
-    mes_num = MESES_NUM.get(mes_raw) or MESES_NUM.get(mes_raw[:3])
+        if not m:
+            m = re.search(
+                r"\b(JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ|"
+                r"Janeiro|Fevereiro|Mar[çc]o|Abril|Maio|Junho|Julho|Agosto|Setembro|Outubro|Novembro|Dezembro)"
+                r"\s*[/\-]\s*(20\d{2}|\d{2})\b",
+                fonte,
+                re.IGNORECASE,
+            )
+        if m:
+            mes_raw = m.group(1).upper()
+            ano_raw = m.group(2)
+            if len(ano_raw) == 2:
+                ano_raw = "20" + ano_raw
+            mes_num = MESES_NUM.get(mes_raw) or MESES_NUM.get(mes_raw[:3])
+            if mes_num:
+                return f"{MESES_PT[mes_num]}/{ano_raw}"
+    return ""
+
+
+def ref_para_mes_ano_planilha(ref_str: str) -> tuple[str, Optional[int]]:
+    """Converte 'OUT/2026' -> ('Outubro', 2026) no padrão das colunas L:O de Controle_Energia."""
+    if not ref_str or "/" not in ref_str:
+        return "", None
+    mes_txt, ano_txt = ref_str.split("/", 1)
+    mes_num = MESES_NUM.get(mes_txt.strip().upper(), 0)
     if not mes_num:
-        return ""
-    return f"{MESES_PT[mes_num]}/{ano_raw}"
+        return "", None
+    try:
+        ano = int(ano_txt.strip())
+    except ValueError:
+        ano = None
+    return MESES_PLANILHA[mes_num], ano
 
 
 def ref_para_ordem_cronologica(ref_str: str) -> str:
-    """Converte NOV/2026 -> 2026-11 para ordenação cronológica."""
+    """Converte OUT/2026 -> 2026-10 para ordenação cronológica."""
     if not ref_str or "/" not in ref_str:
         return "9999-99"
     mes_txt, ano_txt = ref_str.split("/", 1)
@@ -70,7 +95,7 @@ def ref_para_ordem_cronologica(ref_str: str) -> str:
     return f"{ano_txt.strip()}-{mes_num:02d}"
 
 
-_OCR_CACHE: Dict[str, str] = {}   # o Streamlit reexecuta o script a cada clique: evita refazer o OCR
+_OCR_CACHE: Dict[str, str] = {}
 _OCR_MAX_PAGINAS = 3
 
 
@@ -82,11 +107,7 @@ def _idioma_ocr(pytesseract) -> str:
 
 
 def ocr_pdf(pdf_bytes: bytes, dpi: int = 300) -> str:
-    """OCR de PDF sem camada de texto (ex.: 'Microsoft Print to PDF', faturas NETZ impressas em PDF).
-
-    Precisa de pypdfium2 + pytesseract + o programa Tesseract instalado. Se algo faltar, devolve ''
-    (quem chama trata o PDF como ilegível e avisa na observação).
-    """
+    """OCR de PDF sem camada de texto (ex.: faturas CEMIG Alta Tensão e NETZ impressas como imagem)."""
     chave = hashlib.sha1(pdf_bytes).hexdigest()
     if chave in _OCR_CACHE:
         return _OCR_CACHE[chave]
@@ -103,7 +124,7 @@ def ocr_pdf(pdf_bytes: bytes, dpi: int = 300) -> str:
             img = pdf[i].render(scale=dpi / 72).to_pil().convert("L")
             partes.append(pytesseract.image_to_string(img, lang=lang, config="--psm 6"))
         texto = "\n".join(partes)
-    except Exception:  # Tesseract ausente, PDF corrompido...
+    except Exception:
         return ""
     _OCR_CACHE[chave] = texto
     return texto
@@ -130,19 +151,17 @@ def extrair_texto_pdf(pdf_bytes: bytes) -> str:
             texto = "\n".join(partes_pl)
         except Exception:
             pass
-    if len(texto.strip()) < 40:  # PDF só com imagem/vetor, sem texto
+    if len(texto.strip()) < 40:
         texto = ocr_pdf(pdf_bytes)
     return texto
 
 
 def detectar_concessionaria(texto: str) -> str:
-    from .alupar import classificar_documento  # import local: alupar.py importa este módulo
+    from .alupar import classificar_documento
     from .netz import classificar_netz
 
-    # Antes da CEMIG: o Relatório da ACE cita "CEMIG-D" como distribuidora da unidade
     if classificar_documento(texto):
         return CONCESSIONARIA_ALUPAR
-    # Antes da CEMIG: a fatura NETZ cita "Nº INSTALAÇÃO CEMIG" e "Nº CLIENTE CEMIG"
     if classificar_netz(texto):
         return CONCESSIONARIA_NETZ
     t = texto.upper()
@@ -151,45 +170,128 @@ def detectar_concessionaria(texto: str) -> str:
     if "NETZ" in t:
         return "NETZ"
     if "VAGALUME" in t or "COMERC" in t:
-        return "SOU VAGALUME / COMERC"
-    if "ALUPAR" in t:
-        return "ALUPAR"
-    if re.search(r"\bACE\b", t) or "COMERCIALIZADORA DE ENERGIA" in t:
+        return "COMERC"
+    if "ALUPAR" in t or re.search(r"\bACE\b", t):
         return "ACE"
     return "CEMIG"
 
 
 def inferir_nome_unidade(uc_numerica: str, nome_arquivo: str, texto: str) -> str:
-    """Resolve nome da unidade pela UC do PDF, fallback nome do arquivo ou titular."""
+    """Resolve o nome padronizado SNO_... pela UC ou fallback pelo nome do arquivo."""
     if uc_numerica in UC_PARA_UNIDADE:
         return UC_PARA_UNIDADE[uc_numerica]
 
     base = os.path.splitext(os.path.basename(nome_arquivo))[0]
     base_sem_uc = re.sub(r"[_\-\s]*\d{6,14}$", "", base).strip(" _-")
-    if base_sem_uc and base_sem_uc.upper() not in {"FATURA", "CONTA", "CEMIG", "ENERGIA"}:
-        return base_sem_uc
-
-    m_tit = re.search(
-        r"(?:EEE\s+[A-ZÀ-Ú\s]+|ETA\s+[A-ZÀ-Ú\s]+|EEAT\s+[A-ZÀ-Ú\s]+|EPAR\b)",
-        texto,
-        re.IGNORECASE,
-    )
-    if m_tit:
-        return m_tit.group(0).strip().title()
+    if base_sem_uc:
+        norm = base_sem_uc.lower()
+        for nome_sno in set(UC_PARA_UNIDADE.values()):
+            limpo = nome_sno.replace("SNO_", "").lower()
+            if norm in limpo or limpo in norm:
+                return nome_sno
+        if base_sem_uc.upper() not in {"FATURA", "CONTA", "CEMIG", "ENERGIA"}:
+            return base_sem_uc if base_sem_uc.startswith("SNO_") else f"SNO_{base_sem_uc}"
 
     return f"UC {uc_numerica}" if uc_numerica else base
 
 
+def _detectar_bandeira(texto: str) -> Optional[str]:
+    m = re.search(
+        r"Bandeira\s+(Verde|Amarela|Vermelha\s*(?:Patamar\s*)?[12I]{1,2})",
+        texto,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    b = m.group(1).strip().lower()
+    if "verde" in b:
+        return "Verde"
+    if "amarela" in b:
+        return "Amarela"
+    if "2" in b or "ii" in b:
+        return "Vermelha2"
+    if "1" in b or "i" in b:
+        return "Vermelha1"
+    return "Vermelha2"
+
+
+def _detectar_alta_tensao_e_modalidade(texto: str, unidade: str) -> tuple[bool, str]:
+    """Identifica se a fatura CEMIG é Grupo A (Alta Tensão) e se a modalidade é Verde ou Azul."""
+    t = texto.upper()
+    eh_grupo_a = bool(
+        unidade in UNIDADES_ALTA_TENSAO
+        or re.search(r"\bGRUPO\s*A\b|\bA4\b|\bA3A?\b|HORO[\s\-]*SAZONAL|DEMANDA\s+(?:ATIVA|CONTRATADA|ULTRAPASSAGEM)", t)
+        or (re.search(r"\bPONTA\b", t) and re.search(r"FORA\s+(?:DE\s+)?PONTA|\bHFP\b", t))
+    )
+    if not eh_grupo_a:
+        return False, "Baixa Tensão_Convencional"
+
+    if re.search(r"\bAZUL\b|HOR[ÁA]RIA\s+AZUL|DEMANDA\s+(?:ATIVA\s+)?PONTA", t):
+        return True, "Alta Tensão_Azul"
+    if re.search(r"\bVERDE\b|HOR[ÁA]RIA\s+VERDE", t):
+        return True, "Alta Tensão_Verde"
+
+    if unidade in UNIDADES_ALTA_TENSAO:
+        return True, UNIDADES_ALTA_TENSAO[unidade]["cemig_tarifa"]
+    return True, "Alta Tensão_Verde"
+
+
+def _extrair_consumo_hp_hfp_cemig(texto: str) -> tuple[float, float]:
+    """Extrai Consumo Ponta (HP -> col AC) e Fora de Ponta (HFP -> col AD) em faturas CEMIG Grupo A."""
+    kwh_hp = 0.0
+    kwh_hfp = 0.0
+
+    # 1. Linhas da tabela "Itens da Fatura" (Consumo Ativo Ponta/FP, Energia Elétrica Ponta/FP, Uso Sist. Distr. Ponta/FP)
+    padroes_hp = [
+        r"(?:Consumo\s+(?:Ativo\s+)?|Energia\s+(?:El[ée]trica|Ativa)\s+|Uso\s+Sist\.?\s*Distr\.?\s+)Ponta\b[^\n|]*?(?:\|\s*)?kWh\s*(?:\|\s*)?([\d.,]+)",
+        r"(?:Consumo|Energia)\s+HP\b[^\n|]*?(?:\|\s*)?kWh\s*(?:\|\s*)?([\d.,]+)",
+    ]
+    padroes_hfp = [
+        r"(?:Consumo\s+(?:Ativo\s+)?|Energia\s+(?:El[ée]trica|Ativa)\s+|Uso\s+Sist\.?\s*Distr\.?\s+)Fora\s+(?:de\s+)?Ponta\b[^\n|]*?(?:\|\s*)?kWh\s*(?:\|\s*)?([\d.,]+)",
+        r"(?:Consumo|Energia)\s+(?:FP|HFP)\b[^\n|]*?(?:\|\s*)?kWh\s*(?:\|\s*)?([\d.,]+)",
+    ]
+
+    for pat in padroes_hp:
+        achados = [parse_brl_number(m.group(1)) for m in re.finditer(pat, texto, re.IGNORECASE)]
+        achados = [v for v in achados if v > 0]
+        if achados:
+            # Evita somar duas vezes quando TUSD e TE aparecem em linhas separadas com o mesmo kWh
+            kwh_hp = max(achados)
+            break
+
+    for pat in padroes_hfp:
+        achados = [parse_brl_number(m.group(1)) for m in re.finditer(pat, texto, re.IGNORECASE)]
+        achados = [v for v in achados if v > 0]
+        if achados:
+            kwh_hfp = max(achados)
+            break
+
+    # 2. Fallback: tabela "Informações Técnicas" / Leitura dos Medidores (Ponta e Fora Ponta)
+    if kwh_hp == 0.0:
+        for m in re.finditer(
+            r"(?:Energia\s+Ativa|Consumo)\s+Ponta\b[^\n]*?\b([\d.,]+)\s*$",
+            texto,
+            re.IGNORECASE | re.MULTILINE,
+        ):
+            v = parse_brl_number(m.group(1))
+            if v > 0:
+                kwh_hp += v
+
+    if kwh_hfp == 0.0:
+        for m in re.finditer(
+            r"(?:Energia\s+Ativa|Consumo)\s+Fora\s+(?:de\s+)?Ponta\b[^\n]*?\b([\d.,]+)\s*$",
+            texto,
+            re.IGNORECASE | re.MULTILINE,
+        ):
+            v = parse_brl_number(m.group(1))
+            if v > 0:
+                kwh_hfp += v
+
+    return round(kwh_hp, 2), round(kwh_hfp, 2)
+
+
 def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
-    """
-    Parser completo CEMIG (Grupo B / Convencional B3 e Grupo A):
-    - Aceita UCs de 12 ou 13 dígitos com ou sem quebra de linha
-    - Lê faturas apenas com Custo de Disponibilidade (sem kWh na linha do item)
-    - Separa Energia Elétrica (cativo) e Energia SCEE / Compensada GD I/II (injetado)
-    - Unifica Ponta e Fora de Ponta quando aplicável
-    - Soma todos os medidores (incluindo seriais com caracteres gregos)
-    """
-    # 1. UC prioritariamente do conteúdo do PDF (12 ou 13 dígitos)
+    """Parser CEMIG Grupo B (Convencional B3 -> col AB) e Grupo A (Alta Tensão HP/HFP -> cols AC e AD)."""
     uc_match = re.search(
         r"(?:N\.?[º°o]\s*DA\s*UNIDADE\s*CONSUMIDORA|UNIDADE\s+CONSUMIDORA)\s*[:\-]?\s*"
         r"(\d{1,2}\.\d{3}\.\d{3}\.\d{3}-\d{2}|\d{10,13})",
@@ -201,20 +303,19 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
 
     uc_formatada = uc_match.group(1) if uc_match else ""
     uc_numerica = re.sub(r"\D", "", uc_formatada)
-
-    # Fallback para UC no nome do arquivo somente se não encontrada no PDF
     if not uc_numerica:
         m_fn = re.search(r"(\d{10,13})", nome_arquivo)
         if m_fn:
             uc_numerica = m_fn.group(1)
             uc_formatada = uc_numerica
 
-    # 2. Referência e Vencimento
-    referencia = normalizar_referencia(texto)
+    unidade = inferir_nome_unidade(uc_numerica, nome_arquivo, texto)
+    referencia = normalizar_referencia(texto, nome_arquivo)
+    mes_planilha, ano_planilha = ref_para_mes_ano_planilha(referencia)
+
     venc_match = re.search(r"Vencimento\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})", texto, re.IGNORECASE)
     vencimento = venc_match.group(1) if venc_match else ""
 
-    # 3. Endereço completo
     end_match = re.search(
         r"((?:RUA|AV|AVENIDA|RODOVIA|ALM|ALAMEDA|PRACA|PRAÇA|TRAVESSA|ESTRADA|VIA|FAZENDA|SITIO|CHACARA)\b"
         r"[^\n]+(?:\n[^\n]+){0,2}?\n\d{5}-\d{3}\s+[A-ZÀ-Ú\s]+,\s*MG)",
@@ -223,7 +324,6 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
     )
     endereco = re.sub(r"\s*\n\s*", " - ", end_match.group(1).strip()) if end_match else ""
 
-    # 4. Valor Total a Pagar
     tot_match = re.search(
         r"(?:Valor\s+a\s+pagar\s*\(R\$\)|Total\s+a\s+pagar\s*R\$)\s*([\d.,]+)",
         texto,
@@ -233,8 +333,12 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
         tot_match = re.search(r"\bTOTAL\b[^\d\n]*([\d.,]+)", texto, re.IGNORECASE)
     valor_total = parse_brl_number(tot_match.group(1)) if tot_match else 0.0
 
-    # 5. Itens da Fatura
-    kwh_cativo = 0.0
+    eh_alta_tensao, tarifa_modalidade = _detectar_alta_tensao_e_modalidade(texto, unidade)
+    bandeira = _detectar_bandeira(texto)
+
+    kwh_cativo: Optional[float] = None
+    kwh_hp: Optional[float] = None
+    kwh_hfp: Optional[float] = None
     valor_cativo = 0.0
     kwh_injetado = 0.0
     valor_injetado = 0.0
@@ -248,24 +352,30 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
         )
     )
 
-    # 5a. Energia Elétrica (cativo - unifica Ponta/FP/Único)
-    for m in re.finditer(
-        r"Energia\s+El[ée]trica(?:\s+(?:Ponta|Fora\s+Ponta|FP|[ÚU]nico))?\s*(?:\|\s*)?kWh\s*(?:\|\s*)?([\d.,]+)\s*(?:\|\s*)?([\d.,]+)\s*(?:\|\s*)?(-?[\d.,]+)",
-        texto,
-        re.IGNORECASE,
-    ):
-        kwh_cativo += parse_brl_number(m.group(1))
-        valor_cativo += parse_brl_number(m.group(3))
+    if eh_alta_tensao:
+        hp_val, hfp_val = _extrair_consumo_hp_hfp_cemig(texto)
+        kwh_hp = hp_val if hp_val > 0 else None
+        kwh_hfp = hfp_val if hfp_val > 0 else None
+        kwh_cativo = None
+    else:
+        cat_acc = 0.0
+        for m in re.finditer(
+            r"Energia\s+El[ée]trica(?:\s+[ÚU]nico)?\s*(?:\|\s*)?kWh\s*(?:\|\s*)?([\d.,]+)\s*(?:\|\s*)?([\d.,]+)\s*(?:\|\s*)?(-?[\d.,]+)",
+            texto,
+            re.IGNORECASE,
+        ):
+            cat_acc += parse_brl_number(m.group(1))
+            valor_cativo += parse_brl_number(m.group(3))
 
-    # 5b. Custo de Disponibilidade (Unid e Quant vêm vazios na fatura)
-    for m in re.finditer(
-        r"Custo\s+de\s+Disponibilidade\s*(?:\|\s*)*([\d.,]+)\s*(?:\|\s*)?(-?[\d.,]+)",
-        texto,
-        re.IGNORECASE,
-    ):
-        valor_cativo += parse_brl_number(m.group(2))
+        for m in re.finditer(
+            r"Custo\s+de\s+Disponibilidade\s*(?:\|\s*)*([\d.,]+)\s*(?:\|\s*)?(-?[\d.,]+)",
+            texto,
+            re.IGNORECASE,
+        ):
+            valor_cativo += parse_brl_number(m.group(2))
 
-    # 5c. Energia SCEE s/ ICMS ou c/ ICMS (Consumo compensado / injetado)
+        kwh_cativo = round(cat_acc, 2)
+
     for m in re.finditer(
         r"Energia\s+SCEE[^\n|]*\s*(?:\|\s*)?kWh\s*(?:\|\s*)?([\d.,]+)\s*(?:\|\s*)?([\d.,]+)\s*(?:\|\s*)?(-?[\d.,]+)",
         texto,
@@ -274,7 +384,6 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
         kwh_injetado += parse_brl_number(m.group(1))
         valor_injetado += parse_brl_number(m.group(3))
 
-    # 5d. Energia compensada GD I / GD II (abate valor sem duplicar kWh)
     for m in re.finditer(
         r"Energia\s+compensada\s+GD[^\n|]*\s*(?:\|\s*)?kWh\s*(?:\|\s*)?([\d.,]+)\s*(?:\|\s*)?([\d.,]+)\s*(?:\|\s*)?(-?[\d.,]+)",
         texto,
@@ -282,7 +391,6 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
     ):
         valor_injetado += parse_brl_number(m.group(3))
 
-    # 5e. CIP e Compensação DIC
     for m in re.finditer(
         r"(?:Contrib\s+Ilum\s+Publica[^\n|]*|Compensa[çc][ãa]o\s+DIC[^\n|]*)\s*(?:\|\s*)*(-?[\d.,]+)",
         texto,
@@ -290,7 +398,6 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
     ):
         outros_valores += parse_brl_number(m.group(1))
 
-    # 6. Consumo Medido Total (soma todos os medidores na tabela Informações Técnicas)
     kwh_medido = 0.0
     for m in re.finditer(
         r"Energia\s+kWh\s*\|\s*[^\s|]+\s*\|\s*[\d.,]+\s*\|\s*[\d.,]+\s*\|\s*[\d.,]+\s*\|\s*([\d.,]+)",
@@ -299,15 +406,9 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
     ):
         kwh_medido += parse_brl_number(m.group(1))
 
-    if kwh_medido == 0.0:
-        for m in re.finditer(
-            r"Energia\s+kWh\s+[^\s]+\s+[\d.,]+\s+[\d.,]+\s+[\d.,]+\s+([\d.,]+)",
-            texto,
-            re.IGNORECASE,
-        ):
-            kwh_medido += parse_brl_number(m.group(1))
+    if kwh_medido == 0.0 and eh_alta_tensao:
+        kwh_medido = (kwh_hp or 0.0) + (kwh_hfp or 0.0)
 
-    # 7. Saldo atual de geração (quando informado)
     saldo_match = re.search(
         r"SALDO\s+ATUAL\s+DE\s+GERA[ÇC][ÃA]O\s*:\s*([\d.,]+)\s*kWh",
         texto,
@@ -315,229 +416,74 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
     )
     saldo_geracao = parse_brl_number(saldo_match.group(1)) if saldo_match else 0.0
 
-    unidade = inferir_nome_unidade(uc_numerica, nome_arquivo, texto)
-
-    # Observação automática de divergência entre nome do arquivo e UC interna do PDF
     observacoes: List[str] = []
-    m_fn_uc = re.search(r"(\d{11,13})", nome_arquivo)
-    if m_fn_uc and uc_numerica and m_fn_uc.group(1) != uc_numerica:
-        observacoes.append(
-            f"UC do arquivo ({m_fn_uc.group(1)}) difere da UC interna do PDF ({uc_numerica})"
-        )
+    if eh_alta_tensao and (kwh_hp is None or kwh_hfp is None):
+        observacoes.append("Alta Tensão CEMIG: conferir leitura de Consumo HP / HFP")
+
+    fonte_energia = "Mercado Livre Incentivado" if eh_alta_tensao else "Mercado Cativo (GRID)"
 
     return {
         "arquivo": nome_arquivo,
         "concessionaria": "CEMIG",
+        "fonte_energia": fonte_energia,
+        "tarifa_modalidade": tarifa_modalidade,
+        "bandeira": bandeira or ("Vermelha2" if not eh_alta_tensao else None),
         "uc": uc_numerica,
         "uc_formatada": uc_formatada,
         "unidade": unidade,
         "referencia": referencia,
+        "mes_planilha": mes_planilha,
+        "ano_planilha": ano_planilha,
         "ordem_mes": ref_para_ordem_cronologica(referencia),
         "vencimento": vencimento,
         "endereco": endereco,
-        "kwh_cativo": round(kwh_cativo, 2),
-        "valor_cativo": round(valor_cativo, 2),
-        "kwh_injetado": round(kwh_injetado, 2),
-        "valor_injetado": round(valor_injetado, 2),
-        "outros_valores": round(outros_valores, 2),
+        "kwh_cativo": kwh_cativo,
+        "kwh_hp": kwh_hp,
+        "kwh_hfp": kwh_hfp,
+        "valor_cativo": round(valor_cativo, 2) if not eh_alta_tensao else None,
+        "kwh_injetado": round(kwh_injetado, 2) if kwh_injetado else None,
+        "valor_injetado": round(valor_injetado, 2) if valor_injetado else None,
+        "outros_valores": round(outros_valores, 2) if outros_valores else None,
         "valor_total": round(valor_total, 2),
-        "kwh_medido": round(kwh_medido, 2),
-        "saldo_geracao": round(saldo_geracao, 2),
+        "kwh_medido": round(kwh_medido, 2) if kwh_medido else None,
+        "saldo_geracao": round(saldo_geracao, 2) if saldo_geracao else None,
         "tem_injecao": tem_injecao,
         "observacao": "; ".join(observacoes),
     }
 
 
-def parse_fatura_generica(texto: str, concessionaria: str, nome_arquivo: str = "") -> Dict[str, Any]:
-    """Parser para NETZ, SOU VAGALUME/COMERC, ACE e ALUPAR."""
-    uc_match = re.search(
-        r"(?:UC|Unidade\s+Consumidora|Instala[çc][ãa]o)\s*[:\-#]?\s*([\d.\-/]{6,20})",
-        texto,
-        re.IGNORECASE,
-    )
-    uc_formatada = uc_match.group(1).strip() if uc_match else ""
-    uc_numerica = re.sub(r"\D", "", uc_formatada)
+def processar_pdf_bytes(pdf_bytes: bytes, nome_arquivo: str = "") -> List[Dict[str, Any]]:
+    """Extrai texto/OCR de um PDF e encaminha ao parser da concessionária correspondente."""
+    from .alupar import parse_fatura_alupar
+    from .netz import parse_fatura_netz
 
-    referencia = normalizar_referencia(texto)
-    venc_match = re.search(r"Vencimento\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})", texto, re.IGNORECASE)
-    vencimento = venc_match.group(1) if venc_match else ""
-
-    end_match = re.search(
-        r"((?:RUA|AV|AVENIDA|RODOVIA|ALM|ALAMEDA|ESTRADA)\b[^\n]+(?:\n[^\n]+){0,2})",
-        texto,
-        re.IGNORECASE,
-    )
-    endereco = re.sub(r"\s*\n\s*", " - ", end_match.group(1).strip()) if end_match else ""
-
-    tot_match = re.search(
-        r"(?:Valor\s+Total|Total\s+a\s+Pagar|Valor\s+do\s+Documento|Valor\s+L[íi]quido)\s*[:\-]?\s*(?:R\$)?\s*([\d.,]+)",
-        texto,
-        re.IGNORECASE,
-    )
-    valor_total = parse_brl_number(tot_match.group(1)) if tot_match else 0.0
-
-    kwh_match = re.search(
-        r"(?:Energia\s+(?:Ativa|Compensada|Injetada|Contratada|Consumida)|Quantidade)\s*[:\-]?\s*([\d.,]+)\s*(?:kWh|MWh)?",
-        texto,
-        re.IGNORECASE,
-    )
-    kwh_val = parse_brl_number(kwh_match.group(1)) if kwh_match else 0.0
-    if kwh_match and "MWH" in kwh_match.group(0).upper():
-        kwh_val *= 1000.0
-
-    unidade = inferir_nome_unidade(uc_numerica, nome_arquivo, texto)
-
-    return {
-        "arquivo": nome_arquivo,
-        "concessionaria": concessionaria,
-        "uc": uc_numerica,
-        "uc_formatada": uc_formatada,
-        "unidade": unidade,
-        "referencia": referencia,
-        "ordem_mes": ref_para_ordem_cronologica(referencia),
-        "vencimento": vencimento,
-        "endereco": endereco,
-        "kwh_cativo": 0.0,
-        "valor_cativo": 0.0,
-        "kwh_injetado": round(kwh_val, 2),
-        "valor_injetado": round(valor_total, 2),
-        "outros_valores": 0.0,
-        "valor_total": round(valor_total, 2),
-        "kwh_medido": round(kwh_val, 2),
-        "saldo_geracao": 0.0,
-        "tem_injecao": True,
-        "observacao": "",
-    }
-
-
-def registro_pdf_ilegivel(nome_arquivo: str) -> Dict[str, Any]:
-    """PDF sem texto e sem OCR disponível: registro vazio, só com o aviso (nada de valores inventados)."""
-    m = re.search(r"(\d{10,14})(?=\.[A-Za-z]+$|$)", os.path.splitext(nome_arquivo)[0] + ".pdf")
-    uc = m.group(1) if m else ""
-    return {
-        "arquivo": nome_arquivo,
-        "concessionaria": "",
-        "uc": uc,
-        "uc_formatada": uc,
-        "unidade": inferir_nome_unidade(uc, nome_arquivo, ""),
-        "referencia": "",
-        "ordem_mes": "9999-99",
-        "vencimento": "",
-        "endereco": "",
-        "kwh_cativo": None,
-        "valor_cativo": None,
-        "kwh_injetado": None,
-        "valor_injetado": None,
-        "outros_valores": None,
-        "valor_total": None,
-        "kwh_medido": None,
-        "saldo_geracao": None,
-        "tem_injecao": False,
-        "observacao": "PDF sem texto e OCR indisponível (instale o Tesseract, pytesseract e pypdfium2): lançar manualmente",
-    }
-
-
-def processar_arquivo_pdf(pdf_bytes: bytes, nome_arquivo: str) -> Optional[Dict[str, Any]]:
-    """Lê um PDF. Retorna None para documentos que não geram registro sozinhos (ex.: DANFE da ACE)."""
     texto = extrair_texto_pdf(pdf_bytes)
-    if len(texto.strip()) < 40:
-        return registro_pdf_ilegivel(nome_arquivo)
     conc = detectar_concessionaria(texto)
-    if conc == CONCESSIONARIA_NETZ:
-        from .netz import parse_fatura_netz
 
-        return parse_fatura_netz(texto, nome_arquivo)
     if conc == CONCESSIONARIA_ALUPAR:
-        from .alupar import processar_pdf_avulso
+        return [parse_fatura_alupar(texto, nome_arquivo)]
+    if conc in (CONCESSIONARIA_NETZ, "COMERC"):
+        return [parse_fatura_netz(texto, nome_arquivo)]
 
-        return processar_pdf_avulso(texto, nome_arquivo)
-    if conc == "CEMIG":
-        return parse_fatura_cemig(texto, nome_arquivo)
-    return parse_fatura_generica(texto, conc, nome_arquivo)
-
-
-def _nome_entrada_zip(info: zipfile.ZipInfo) -> str:
-    """Caminho da entrada do ZIP com acentos corrigidos e separador '/'."""
-    nome = info.filename
-    if not info.flag_bits & 0x800:  # UTF-8 não declarado: o Python decodificou como cp437
-        try:
-            nome = nome.encode("cp437").decode("utf-8")
-        except (UnicodeEncodeError, UnicodeDecodeError):
-            pass
-    # algumas ferramentas gravam os acentos como "#U00e7"
-    nome = re.sub(r"#U([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), nome)
-    return nome.replace("\\", "/")
+    reg = parse_fatura_cemig(texto, nome_arquivo)
+    return [reg]
 
 
-def _processar_zip(raw: bytes) -> List[Dict[str, Any]]:
-    """Processa um ZIP: pastas ALUPAR/ACE (Fatura + Relatório + NF.xml) e PDFs soltos."""
-    from .alupar import classificar_documento, montar_registro_alupar, papel_do_arquivo  # evita import circular
-
-    registros: List[Dict[str, Any]] = []
-    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-        entradas: Dict[str, zipfile.ZipInfo] = {}
-        for info in zf.infolist():
-            caminho = _nome_entrada_zip(info)
-            base = posixpath.basename(caminho)
-            if info.is_dir() or caminho.startswith("__MACOSX/") or base.startswith("._"):
-                continue
-            entradas[caminho] = info
-
-        # 1) Pacotes ALUPAR/ACE: uma pasta por unidade, com Fatura.pdf, Relatorio.pdf, DANFE.pdf e NF.xml
-        pastas: Dict[str, Dict[str, str]] = {}
-        for caminho in entradas:
-            papel = papel_do_arquivo(posixpath.basename(caminho))
-            if papel:
-                pastas.setdefault(posixpath.dirname(caminho), {}).setdefault(papel, caminho)
-
-        consumidos = set()
-        for pasta, arqs in pastas.items():
-            textos = {
-                papel: extrair_texto_pdf(zf.read(entradas[arqs[papel]]))
-                for papel in ("fatura", "relatorio")
-                if papel in arqs
-            }
-            eh_alupar = (
-                classificar_documento(textos.get("fatura", "")) == "fatura"
-                or classificar_documento(textos.get("relatorio", "")) == "relatorio"
-            )
-            if not eh_alupar:
-                continue
-            xml_bytes = zf.read(entradas[arqs["xml"]]) if "xml" in arqs else None
-            registros.append(
-                montar_registro_alupar(
-                    textos.get("fatura", ""),
-                    textos.get("relatorio", ""),
-                    xml_bytes,
-                    posixpath.basename(pasta),
-                    arqs.get("fatura") or arqs["relatorio"],
-                )
-            )
-            consumidos.update(arqs.values())
-
-        # 2) Demais PDFs (CEMIG, NETZ...)
-        for caminho, info in entradas.items():
-            if caminho in consumidos or not caminho.lower().endswith(".pdf"):
-                continue
-            reg = processar_arquivo_pdf(zf.read(info), posixpath.basename(caminho))
-            if reg:
-                registros.append(reg)
-    return registros
-
-
-def processar_uploads(arquivos: List[Any]) -> List[Dict[str, Any]]:
-    """Recebe lista de UploadedFile (PDF ou ZIP) e retorna registros ordenados por mês e unidade."""
+def processar_arquivos_upload(arquivos: List[tuple[str, bytes]]) -> List[Dict[str, Any]]:
+    """Processa uma lista de uploads (PDFs avulsos ou pacotes ZIP contendo PDFs)."""
     resultados: List[Dict[str, Any]] = []
-    for arq in arquivos:
-        nome = getattr(arq, "name", "fatura.pdf")
-        raw = arq.read() if hasattr(arq, "read") else arq
-        if nome.lower().endswith(".zip"):
-            resultados.extend(_processar_zip(raw))
-        elif nome.lower().endswith(".pdf"):
-            reg = processar_arquivo_pdf(raw, nome)
-            if reg:
-                resultados.append(reg)
-
-    # Ordenação cronológica por mês e alfabética por unidade
-    resultados.sort(key=lambda r: (r.get("ordem_mes", "9999-99"), r.get("unidade", "").upper(), r.get("uc", "")))
+    for nome, conteudo in arquivos:
+        lower = nome.lower()
+        if lower.endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(conteudo)) as zf:
+                for info in sorted(zf.infolist(), key=lambda x: x.filename):
+                    if info.is_dir():
+                        continue
+                    base = posixpath.basename(info.filename)
+                    if not base or base.startswith(".") or base.startswith("__"):
+                        continue
+                    if base.lower().endswith(".pdf"):
+                        resultados.extend(processar_pdf_bytes(zf.read(info.filename), base))
+        elif lower.endswith(".pdf"):
+            resultados.extend(processar_pdf_bytes(conteudo, os.path.basename(nome)))
     return resultados
