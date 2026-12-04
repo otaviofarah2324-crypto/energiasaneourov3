@@ -21,10 +21,16 @@ from .config import (
 )
 
 
-def parse_brl_number(val_str: str) -> float:
-    """Converte número em formato brasileiro: ponto = milhar, vírgula = decimal (1.234,56 -> 1234.56; 7.085 -> 7085)."""
-    if not val_str:
+def parse_brl_number(val_str: Any) -> float:
+    """Converte número no padrão brasileiro estrito:
+    - '.' é SEMPRE divisor de milhar (removido; nunca usado como separador decimal).
+    - ',' é SEMPRE separador decimal (convertido para '.').
+    Exemplos: '1.234,56' -> 1234.56 | '2.943,00' -> 2943.0 | '2.943' -> 2943.0 | '7.085' -> 7085.0.
+    """
+    if val_str is None:
         return 0.0
+    if isinstance(val_str, (int, float)) and not isinstance(val_str, bool):
+        return float(val_str)
     s = re.sub(r"[^\d,.-]", "", str(val_str).strip())
     if not s or s in {"-", ".", ","}:
         return 0.0
