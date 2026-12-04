@@ -1,108 +1,158 @@
-"""Geração e atualização da planilha Excel de controle de energia SANEOURO."""
+"""Atualização da planilha Controle_Energia (rg energia.xlsx) preservando fórmulas, estilos e padrão SNO_."""
 
 import io
-from typing import Any, Dict, List, Optional
+from copy import copy
+from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
+
+from .config import UNIDADES_ALTA_TENSAO
 
 
-COLUNAS_PADRAO = [
-    "Mês Ref.",
-    "Unidade",
-    "UC",
-    "Concessionária",
-    "Vencimento",
-    "Consumo Medido (kWh)",
-    "Consumo Cativo (kWh)",
-    "Valor Cativo / Disp. (R$)",
-    "Energia Injetada / GD (kWh)",
-    "Valor GD Líquido (R$)",
-    "CIP / Outros (R$)",
-    "Valor Total Fatura (R$)",
-    "Saldo Geração (kWh)",
-    "Endereço",
-    "Arquivo",
-    "Observação",
-]
+def _copiar_estilo_linha(ws, src_row: int, dst_row: int, max_col: int = 64) -> None:
+    """Clona estilos e fórmulas ajustando o número da linha nas referências relativas."""
+    ws.row_dimensions[dst_row].height = ws.row_dimensions[src_row].height
+    for col in range(1, max_col + 1):
+        src = ws.cell(src_row, col)
+        dst = ws.cell(dst_row, col)
+        val = src.value
+        if isinstance(val, str) and val.startswith("="):
+            val = val.replace(f"$C{src_row}", f"$C{dst_row}")
+            for pref in ("AH", "AI", "AC", "AD", "AE", "AB", "AG", "AZ", "AX", "Q", "D"):
+                val = val.replace(f"{pref}{src_row}", f"{pref}{dst_row}")
+        dst.value = val
+        if src.has_style:
+            dst.font = copy(src.font)
+            dst.fill = copy(src.fill)
+            dst.border = copy(src.border)
+            dst.alignment = copy(src.alignment)
+            dst.number_format = src.number_format
+
+
+def _chave_linha(ws, row: int) -> Tuple[str, str, str]:
+    """Chave (Mês, Unidade SNO_, Distribuidora/Fonte) para localizar linhas existentes."""
+    mes = str(ws.cell(row, 12).value or "").strip().lower()
+    unidade = str(ws.cell(row, 3).value or "").strip()
+    dist = str(ws.cell(row, 18).value or "").strip().upper()
+    return mes, unidade, dist
+
+
+def _aplicar_registro_na_linha(ws, row: int, reg: Dict[str, Any]) -> None:
+    """Grava os campos medidos e financeiros na linha do padrão Controle_Energia."""
+    conc = (reg.get("concessionaria") or "").upper()
+    unidade = reg.get("unidade") or ""
+
+    ws.cell(row, 2).value = "Saneouro"
+    if unidade:
+        ws.cell(row, 3).value = unidade
+    if reg.get("mes_planilha"):
+        for col_m in (12, 13, 14):
+            ws.cell(row, col_m).value = reg["mes_planilha"]
+    if reg.get("ano_planilha"):
+        ws.cell(row, 15).value = reg["ano_planilha"]
+
+    if conc in ("ACE", "ALUPAR", "ALUPAR / ACE"):
+        tarifa = UNIDADES_ALTA_TENSAO.get(unidade, {}).get("ace_tarifa", "Alta Tensão_Verde")
+        ws.cell(row, 17).value = "Mercado Livre Incentivado"
+        ws.cell(row, 18).value = "ACE"
+        ws.cell(row, 19).value = tarifa
+        ws.cell(row, 20).value = "Vermelha2"
+        ws.cell(row, 28).value = None
+        ws.cell(row, 29).value = None
+        ws.cell(row, 30).value = None
+        ws.cell(row, 31).value = None
+        if reg.get("valor_total") is not None:
+            ws.cell(row, 50).value = reg["valor_total"]
+
+    elif conc in ("NETZ", "COMERC", "SOU VAGALUME / COMERC"):
+        dist_nome = "NETZ" if "NETZ" in conc else "COMERC"
+        ws.cell(row, 17).value = "Injeção de energia renovável (compra)"
+        ws.cell(row, 18).value = dist_nome
+        ws.cell(row, 19).value = "Baixa Tensão_Convencional"
+        ws.cell(row, 20).value = None
+        ws.cell(row, 28).value = None
+        ws.cell(row, 29).value = None
+        ws.cell(row, 30).value = None
+        if reg.get("kwh_injetado") is not None:
+            ws.cell(row, 31).value = reg["kwh_injetado"]  # Col AE
+        if reg.get("valor_total") is not None:
+            ws.cell(row, 50).value = reg["valor_total"]   # Col AX
+
+    else:
+        # CEMIG (Baixa Tensão ou Alta Tensão)
+        eh_at = reg.get("tarifa_modalidade", "").startswith("Alta Tensão") or unidade in UNIDADES_ALTA_TENSAO
+        ws.cell(row, 18).value = "CEMIG"
+        if eh_at:
+            tarifa = reg.get("tarifa_modalidade") or UNIDADES_ALTA_TENSAO.get(unidade, {}).get("cemig_tarifa", "Alta Tensão_Verde")
+            ws.cell(row, 17).value = "Mercado Livre Incentivado"
+            ws.cell(row, 19).value = tarifa
+            ws.cell(row, 28).value = None  # Col AB vazia na Alta Tensão
+            if reg.get("kwh_hp") is not None:
+                ws.cell(row, 29).value = reg["kwh_hp"]    # Col AC = Consumo HP [kWh]
+            if reg.get("kwh_hfp") is not None:
+                ws.cell(row, 30).value = reg["kwh_hfp"]   # Col AD = Consumo HFP [kWh]
+        else:
+            ws.cell(row, 17).value = "Mercado Cativo (GRID)"
+            ws.cell(row, 19).value = "Baixa Tensão_Convencional"
+            if reg.get("bandeira"):
+                ws.cell(row, 20).value = reg["bandeira"]
+            if reg.get("kwh_cativo") is not None:
+                ws.cell(row, 28).value = reg["kwh_cativo"]  # Col AB = Consumo Cativo/B3 [kWh]
+            ws.cell(row, 29).value = None
+            ws.cell(row, 30).value = None
+
+        if reg.get("valor_total") is not None:
+            ws.cell(row, 50).value = reg["valor_total"]     # Col AX = Custo Total [R$]
 
 
 def gerar_planilha_excel(
     registros: List[Dict[str, Any]],
     planilha_base_bytes: Optional[bytes] = None,
 ) -> bytes:
-    """Cria ou atualiza planilha Excel agrupada cronologicamente por mês e ordenada alfabeticamente por unidade."""
-    if planilha_base_bytes:
-        wb = openpyxl.load_workbook(io.BytesIO(planilha_base_bytes))
-        ws = wb.active
-    else:
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Controle Energia"
+    """Atualiza a aba Controle_Energia mantendo todas as colunas, fórmulas e formatação originais."""
+    if not planilha_base_bytes:
+        raise ValueError("Envie a planilha modelo rg energia.xlsx para preencher no padrão Controle_Energia.")
 
-    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
-    header_font = Font(color="FFFFFF", bold=True, size=10)
-    zebra_fill = PatternFill(start_color="F4F7FA", end_color="F4F7FA", fill_type="solid")
-    thin_side = Side(style="thin", color="D9D9D9")
-    border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    wb = openpyxl.load_workbook(io.BytesIO(planilha_base_bytes))
+    ws = wb["Controle_Energia"] if "Controle_Energia" in wb.sheetnames else wb.active
 
-    # Cabeçalho se planilha nova
-    if ws.max_row == 1 and ws.cell(1, 1).value is None:
-        for col_idx, titulo in enumerate(COLUNAS_PADRAO, start=1):
-            cell = ws.cell(1, col_idx, titulo)
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-            cell.border = border
-        ws.row_dimensions[1].height = 24
-        ws.freeze_panes = "A2"
+    # Indexa linhas já existentes na aba Controle_Energia (ex.: Outubro/2026 nas linhas 767..850)
+    indice_linhas: Dict[Tuple[str, str, str], int] = {}
+    ultima_linha_preenchida = 3
+    for r in range(4, ws.max_row + 1):
+        if ws.cell(r, 3).value is not None:
+            ultima_linha_preenchida = r
+            indice_linhas[_chave_linha(ws, r)] = r
 
-    # Ordena registros: cronológico por mês, alfabético por unidade
     ordenados = sorted(
         registros,
-        key=lambda r: (r.get("ordem_mes", "9999-99"), r.get("unidade", "").upper(), r.get("uc", "")),
+        key=lambda r: (r.get("ordem_mes", "9999-99"), r.get("unidade", "").upper(), r.get("concessionaria", "")),
     )
 
-    start_row = ws.max_row + 1
-    for idx, reg in enumerate(ordenados):
-        row_num = start_row + idx
-        valores = [
-            reg.get("referencia", ""),
-            reg.get("unidade", ""),
-            reg.get("uc_formatada") or reg.get("uc", ""),
-            reg.get("concessionaria", ""),
-            reg.get("vencimento", ""),
-            reg.get("kwh_medido", 0.0),
-            reg.get("kwh_cativo", 0.0),
-            reg.get("valor_cativo", 0.0),
-            reg.get("kwh_injetado", 0.0),
-            reg.get("valor_injetado", 0.0),
-            reg.get("outros_valores", 0.0),
-            reg.get("valor_total", 0.0),
-            reg.get("saldo_geracao", 0.0),
-            reg.get("endereco", ""),
-            reg.get("arquivo", ""),
-            reg.get("observacao", ""),
-        ]
-        for col_idx, val in enumerate(valores, start=1):
-            cell = ws.cell(row_num, col_idx, val)
-            cell.border = border
-            if idx % 2 == 1:
-                cell.fill = zebra_fill
-            if col_idx in (6, 7, 9, 13):
-                cell.number_format = "#,##0.00"
-            elif col_idx in (8, 10, 11, 12):
-                cell.number_format = "R$ #,##0.00"
+    for reg in ordenados:
+        mes_str = (reg.get("mes_planilha") or "").strip().lower()
+        unidade = (reg.get("unidade") or "").strip()
+        conc = (reg.get("concessionaria") or "").strip().upper()
+        if conc in ("ALUPAR", "ALUPAR / ACE"):
+            conc = "ACE"
+        elif "NETZ" in conc:
+            conc = "NETZ"
+        elif "COMERC" in conc or "VAGALUME" in conc:
+            conc = "COMERC"
 
-    # Ajuste de largura de colunas
-    for col_idx in range(1, len(COLUNAS_PADRAO) + 1):
-        col_letter = get_column_letter(col_idx)
-        max_len = max(
-            (len(str(ws.cell(r, col_idx).value or "")) for r in range(1, ws.max_row + 1)),
-            default=12,
-        )
-        ws.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 45)
+        row_alvo = indice_linhas.get((mes_str, unidade, conc))
+        if row_alvo is None and conc in ("NETZ", "COMERC"):
+            # Linhas pré-criadas podem estar com COMERC e mudar para NETZ (ou vice-versa)
+            outro = "COMERC" if conc == "NETZ" else "NETZ"
+            row_alvo = indice_linhas.get((mes_str, unidade, outro))
+
+        if row_alvo is None:
+            row_alvo = ultima_linha_preenchida + 1
+            _copiar_estilo_linha(ws, ultima_linha_preenchida, row_alvo)
+            ultima_linha_preenchida = row_alvo
+            indice_linhas[(mes_str, unidade, conc)] = row_alvo
+
+        _aplicar_registro_na_linha(ws, row_alvo, reg)
 
     out = io.BytesIO()
     wb.save(out)
