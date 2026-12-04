@@ -22,19 +22,13 @@ from .config import (
 
 
 def parse_brl_number(val_str: str) -> float:
-    """Converte números em formato BR (1.234,56) ou misto/US (597.05) para float."""
+    """Converte número em formato brasileiro: ponto = milhar, vírgula = decimal (1.234,56 -> 1234.56; 7.085 -> 7085)."""
     if not val_str:
         return 0.0
     s = re.sub(r"[^\d,.-]", "", str(val_str).strip())
     if not s or s in {"-", ".", ","}:
         return 0.0
-    if "," in s and "." in s:
-        if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
-        else:
-            s = s.replace(",", "")
-    elif "," in s:
-        s = s.replace(",", ".")
+    s = s.replace(".", "").replace(",", ".")
     try:
         return float(s)
     except ValueError:
@@ -236,14 +230,6 @@ def _detectar_alta_tensao_e_modalidade(texto: str, unidade: str) -> tuple[bool, 
     return True, "Alta Tensão_Verde"
 
 
-def _parse_kwh_br(val_str: str) -> float:
-    """kWh em formato BR: "7.085" é sete mil e oitenta e cinco (ponto = milhar), não 7,085."""
-    s = re.sub(r"[^\d,.]", "", str(val_str or ""))
-    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", s):
-        return float(s.replace(".", ""))
-    return parse_brl_number(s)
-
-
 def _extrair_consumo_hp_hfp_cemig(texto: str) -> tuple[float, float]:
     """Extrai Consumo Ponta (HP -> col AC) e Fora de Ponta (HFP -> col AD) em faturas CEMIG Grupo A."""
     kwh_hp = 0.0
@@ -263,7 +249,7 @@ def _extrair_consumo_hp_hfp_cemig(texto: str) -> tuple[float, float]:
     ]
 
     for pat in padroes_hp:
-        achados = [_parse_kwh_br(m.group(1)) for m in re.finditer(pat, texto, re.IGNORECASE)]
+        achados = [parse_brl_number(m.group(1)) for m in re.finditer(pat, texto, re.IGNORECASE)]
         achados = [v for v in achados if v > 0]
         if achados:
             # Evita somar duas vezes quando TUSD e TE aparecem em linhas separadas com o mesmo kWh
@@ -271,7 +257,7 @@ def _extrair_consumo_hp_hfp_cemig(texto: str) -> tuple[float, float]:
             break
 
     for pat in padroes_hfp:
-        achados = [_parse_kwh_br(m.group(1)) for m in re.finditer(pat, texto, re.IGNORECASE)]
+        achados = [parse_brl_number(m.group(1)) for m in re.finditer(pat, texto, re.IGNORECASE)]
         achados = [v for v in achados if v > 0]
         if achados:
             kwh_hfp = max(achados)
@@ -284,7 +270,7 @@ def _extrair_consumo_hp_hfp_cemig(texto: str) -> tuple[float, float]:
             texto,
             re.IGNORECASE | re.MULTILINE,
         ):
-            v = _parse_kwh_br(m.group(1))
+            v = parse_brl_number(m.group(1))
             if v > 0:
                 kwh_hp += v
 
@@ -294,7 +280,7 @@ def _extrair_consumo_hp_hfp_cemig(texto: str) -> tuple[float, float]:
             texto,
             re.IGNORECASE | re.MULTILINE,
         ):
-            v = _parse_kwh_br(m.group(1))
+            v = parse_brl_number(m.group(1))
             if v > 0:
                 kwh_hfp += v
 
@@ -403,7 +389,7 @@ def parse_fatura_cemig(texto: str, nome_arquivo: str = "") -> Dict[str, Any]:
         valor_injetado += parse_brl_number(m.group(3))
 
     for m in re.finditer(
-        r"(?:Contrib\s+Ilum\s+Publica[^\n|]*|Compensa[çc][ãa]o\s+DIC[^\n|]*)\s*(?:\|\s*)*(-?[\d.,]+)",
+        r"(?:Contrib\s+Ilum\s+Publica|Compensa[çc][ãa]o\s+DIC)[^\n|\d]*(?:\|\s*)*(-?[\d.,]+)",
         texto,
         re.IGNORECASE,
     ):
