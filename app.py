@@ -1,11 +1,13 @@
 """Aplicação Streamlit — Controle de Energia SANEOURO (Controle_Energia)."""
 
 import importlib
+import io
 import re
 import sys
 from datetime import datetime
 from pathlib import Path
 
+import openpyxl
 import pandas as pd
 import streamlit as st
 
@@ -18,9 +20,18 @@ st.set_page_config(
 
 def _importar_rg():
     from rg.extract import processar_arquivos_upload
-    from rg.planilha import gerar_planilha_excel
+    from rg.planilha import (
+        auditar_formulas_planilha,
+        gerar_planilha_excel,
+        gerar_resumo_conciliacao,
+    )
 
-    return processar_arquivos_upload, gerar_planilha_excel
+    return (
+        processar_arquivos_upload,
+        gerar_planilha_excel,
+        auditar_formulas_planilha,
+        gerar_resumo_conciliacao,
+    )
 
 
 def _carregar_rg():
@@ -63,7 +74,12 @@ def _mostrar_diagnostico(exc: ImportError) -> None:
 
 
 try:
-    processar_arquivos_upload, gerar_planilha_excel = _carregar_rg()
+    (
+        processar_arquivos_upload,
+        gerar_planilha_excel,
+        auditar_formulas_planilha,
+        gerar_resumo_conciliacao,
+    ) = _carregar_rg()
 except ImportError as exc:
     _mostrar_diagnostico(exc)
     st.stop()
@@ -122,6 +138,96 @@ def _executar_analise(faturas_files) -> None:
     }
 
 
+def _renderizar_painel_auditoria(excel_atualizado: bytes, registros_finais: list) -> bool:
+    """Exibe integridade de fórmulas, alertas de OCR/histórico e pendências de pareamento."""
+    wb = openpyxl.load_workbook(io.BytesIO(excel_atualizado))
+    ws = wb["Controle_Energia"] if "Controle_Energia" in wb.sheetnames else wb.active
+
+    meses_lote = sorted({str(r.get("mes_planilha") or "").strip() for r in registros_finais if r.get("mes_planilha")})
+    comp_titulo = ", ".join(meses_lote) if meses_lote else "Lote atual"
+
+    st.divider()
+    st.subheader(f"Auditoria e Fechamento — {comp_titulo}")
+
+    # 1. Validação estrutural das fórmulas (colunas AG, AH, AI)
+    erros_formulas = auditar_formulas_planilha(ws, col_identificador=3)
+    if erros_formulas:
+        st.error(
+            f"Foram detectados {len(erros_formulas)} erro(s) de fórmula após a inserção de linhas. "
+            "Revise antes de substituir a planilha oficial:"
+        )
+        for erro in erros_formulas:
+            st.code(erro, language="text")
+    else:
+        st.success("Fórmulas das colunas AG, AH e AI validadas sem desalinhamento.")
+
+    # 2. Consolidação de pendências (CEMIG em espera vs. guias auxiliares GD em espera)
+    cemig_espera: list[str] = []
+    aux_espera: list[str] = []
+    if meses_lote:
+        for mes_ref in meses_lote:
+            res = gerar_resumo_conciliacao(ws, competencia=mes_ref)
+            cemig_espera.extend(res["cemig_em_espera"])
+            aux_espera.extend(res["auxiliares_em_espera"])
+    else:
+        res = gerar_resumo_conciliacao(ws)
+        cemig_espera = res["cemig_em_espera"]
+        aux_espera = res["auxiliares_em_espera"]
+
+    com_alerta = [
+        r for r in registros_finais
+        if r.get("precisa_revisao") or "[ALERTA]" in str(r.get("observacao") or "")
+    ]
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("CEMIG em espera (manual)", len(cemig_espera))
+    m2.metric("Guias auxiliares GD em espera", len(aux_espera))
+    m3.metric("Alertas de revisão (OCR)", len(com_alerta))
+
+    if com_alerta:
+        st.warning("Registros sinalizados para conferência de leitura/OCR:")
+        df_alertas = pd.DataFrame(
+            [
+                {
+                    "Unidade": r.get("unidade") or "-",
+                    "UC": r.get("uc") or "-",
+                    "Concessionária": r.get("concessionaria") or "-",
+                    "Valor Total (R$)": r.get("valor_total"),
+                    "Observação / Alerta": r.get("observacao") or "",
+                }
+                for r in com_alerta
+            ]
+        )
+        st.dataframe(df_alertas, use_container_width=True, hide_index=True)
+
+    col_e, col_d = st.columns(2)
+    with col_e:
+        with st.expander(
+            f"Linhas CEMIG criadas em espera ({len(cemig_espera)})",
+            expanded=bool(cemig_espera),
+        ):
+            if cemig_espera:
+                st.caption("Receberam ACE/ALUPAR/COMERC/NETZ e aguardam dados da CEMIG:")
+                for item in sorted(cemig_espera):
+                    st.markdown(f"- `{item}`")
+            else:
+                st.write("Nenhuma linha CEMIG pendente.")
+
+    with col_d:
+        with st.expander(
+            f"Guias auxiliares GD em espera ({len(aux_espera)})",
+            expanded=bool(aux_espera),
+        ):
+            if aux_espera:
+                st.caption("CEMIG com energia injetada detectada aguardando fatura da geradora:")
+                for item in sorted(aux_espera):
+                    st.markdown(f"- `{item}`")
+            else:
+                st.write("Nenhuma guia auxiliar pendente.")
+
+    return len(erros_formulas) == 0
+
+
 def _mostrar_resultados(analise: dict, planilha_file) -> None:
     registros = analise["registros"]
     if not registros:
@@ -167,13 +273,15 @@ def _mostrar_resultados(analise: dict, planilha_file) -> None:
     except Exception as exc:
         st.error(f"Erro ao atualizar a planilha: {exc}")
         return
+
+    planilha_integra = _renderizar_painel_auditoria(excel_atualizado, completos)
     st.success("Planilha Controle_Energia atualizada com sucesso!")
     st.download_button(
         label="⬇️ Baixar rg energia.xlsx atualizado",
         data=excel_atualizado,
         file_name="rg energia_atualizado.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
+        type="primary" if planilha_integra else "secondary",
     )
 
 
